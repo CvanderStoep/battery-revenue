@@ -2,10 +2,11 @@
 """
 Opbrengst thuisbatterij per kwartier en per dag.
 
-Twee scenario's, a = marktprijs + energiebelasting, f = terugleverprijs:
-  met salderen:    winst = (ontladen_kWh - geladen_kWh) * a
-  zonder salderen: winst = (Gi' - Gi) * a - (Ge' - Ge) * f
-                   Gi/Ge = werkelijke afname/teruglevering, Gi'/Ge' = zonder batterij
+Getoond wordt alleen de winst zonder salderen (salderen stopt per 2027-01-01):
+  winst = (Gi' - Gi) * a - (Ge' - Ge) * f
+  a = marktprijs + energiebelasting, f = terugleverprijs,
+  Gi/Ge = werkelijke afname/teruglevering, Gi'/Ge' = zonder batterij.
+Het veld profit_saldering_eur (= (ontladen - geladen) * a) wordt nog wel geschreven, voor de geschiedenis.
 
 Bronnen (Home Assistant -> InfluxDB 2.x):
   - sensor.plug_in_battery_power                          vermogen batterij (W)
@@ -67,7 +68,7 @@ CHARGE_IS_POSITIVE = True   # True: positief vermogen = laden, negatief = ontlad
 
 # De prijssensor geeft de marktprijs incl. btw; energiebelasting (ook incl. btw)
 # komt erbij (EUR/kWh).
-ENERGY_TAX = float(os.getenv("ENERGY_TAX_EUR_KWH", "0.11"))
+ENERGY_TAX = float(os.getenv("ENERGY_TAX_EUR_KWH", "0.1065"))  # tarief 2027 incl. btw
 # Zonder salderen: terugleverprijs f = marktprijs - terugleverkosten (EUR/kWh).
 FEED_IN_COST = float(os.getenv("FEED_IN_COST_EUR_KWH", "0.0"))
 
@@ -184,7 +185,7 @@ def plot(local: pd.DataFrame, doel) -> None:
     ax_s.grid(alpha=0.3)
 
     ax_p.step(t, local["price"], where="post", color="tab:blue",
-              label=f"incl. energiebelasting (+{ENERGY_TAX:.2f})")
+              label=f"incl. energiebelasting (+{ENERGY_TAX:.4f})")
     ax_p.step(t, local["price_market"], where="post", color="tab:blue", alpha=0.4,
               linestyle=":", label="marktprijs")
     ax_p.set_ylabel("Prijs (EUR/kWh)")
@@ -241,21 +242,19 @@ def plot(local: pd.DataFrame, doel) -> None:
     ax_n.legend(loc="upper right")
     ax_n.grid(alpha=0.3)
 
-    # Winst per dag (zelfde getallen als de dagtabel in de terminal): per dag
-    # twee balken naast elkaar, links met salderen, rechts zonder.
-    reeksen = [("profit_saldering_eur", "met salderen", "tab:blue"),
-               ("profit_zonder_saldering_eur", "zonder salderen", "tab:orange")]
+    # Winst per dag zonder salderen (zelfde getallen als de dagtabel in de terminal).
+    reeksen = [("profit_zonder_saldering_eur", "winst zonder salderen", "tab:orange")]
     winst = local[[k for k, _, _ in reeksen]]
     for _, g in winst.groupby(t.date):
         begin, eind = g.index[0], g.index[-1] + pd.Timedelta(minutes=15)
         if begin.hour == 0 and begin.minute == 0:
             for a in (ax_s, ax_p, ax_b, ax_n, ax_w):
                 a.axvline(begin, color="0.4", linewidth=0.8, linestyle=":")
-        breedte = (eind - begin) * 0.4
+        breedte = (eind - begin) * 0.6
         midden = begin + (eind - begin) / 2
-        for i, (kol, _, kleur) in enumerate(reeksen):
+        for kol, _, kleur in reeksen:
             totaal = round(g[kol].sum(), 2) + 0.0      # + 0.0 voorkomt "-0.00"
-            x = midden - breedte if i == 0 else midden
+            x = midden - breedte / 2
             ax_w.bar(x, totaal, width=breedte, align="edge", color=kleur, alpha=0.7)
             if eind - begin < pd.Timedelta(hours=6):   # te smal voor een leesbaar label
                 continue
@@ -402,14 +401,13 @@ def run(args) -> None:
                 print(local[["solar_w", "gi_w", "ge_w", "car_w", "batt_w", "price_market", "price"]
                             + cols].round(4).to_string())
         dagcols = ["charged_kwh", "discharged_kwh", "gi_kwh", "ge_kwh",
-                   "gi_zonder_batt_kwh", "ge_zonder_batt_kwh",
-                   "profit_saldering_eur", "profit_zonder_saldering_eur"]
+                   "gi_zonder_batt_kwh", "ge_zonder_batt_kwh", "profit_zonder_saldering_eur"]
         daily = local.groupby(local.index.date)[dagcols].sum()
         with pd.option_context("display.width", 250):
             print()
             print(daily.round(3).to_string())
-        print(f"\nTotaal met salderen:    {daily['profit_saldering_eur'].sum():6.2f} EUR")
-        print(f"Totaal zonder salderen: {daily['profit_zonder_saldering_eur'].sum():6.2f} EUR")
+        print(f"\nWinst zonder salderen: {daily['profit_zonder_saldering_eur'].sum():6.2f} EUR "
+              f"(energiebelasting {ENERGY_TAX:.4f}, terugleverkosten {FEED_IN_COST:.4f} EUR/kWh)")
 
         if args.plot is not None:
             plot(local, args.plot)
