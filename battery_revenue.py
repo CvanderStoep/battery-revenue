@@ -170,7 +170,6 @@ def plot(local: pd.DataFrame, doel) -> None:
         matplotlib.use("Agg")           # opslaan werkt ook zonder scherm (Pi/Docker)
     import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Patch
 
     t = local.index
     batt = local["batt_w"] * POWER_TO_W * (1 if CHARGE_IS_POSITIVE else -1)
@@ -263,10 +262,10 @@ def plot(local: pd.DataFrame, doel) -> None:
                           ha="center", va="bottom" if totaal >= 0 else "top", fontsize=8)
     ax_w.axhline(0, color="0.5", linewidth=0.8)
     ax_w.set_ylabel("Winst per dag (EUR)")
-    ax_w.legend(handles=[Patch(color=kleur, alpha=0.7,
-                               label=f"{label} (totaal {winst[kol].sum():+.2f})")
-                         for kol, label, kleur in reeksen],
-                loc="upper left", fontsize=9)
+    # Titel boven het paneel in plaats van een legenda: die viel over de label van de eerste balk.
+    kol, label, _ = reeksen[0]
+    ax_w.set_title(f"{label[0].upper()}{label[1:]} per dag (totaal {winst[kol].sum():+.2f} EUR)",
+                   loc="left", fontsize=9)
     ax_w.margins(y=0.3)                        # ruimte voor de labels
     ax_w.grid(alpha=0.3)
 
