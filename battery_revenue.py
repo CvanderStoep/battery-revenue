@@ -18,12 +18,9 @@ Installeren:  pip install influxdb-client pandas
 Draaien:      python battery_revenue.py --days 7 --dry-run
 """
 import argparse
-import io
 import os
-import threading
 import time
 import warnings
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pandas as pd
 from influxdb_client import InfluxDBClient, Point, WritePrecision
@@ -158,186 +155,8 @@ def energie_per_kwartier(minuut: pd.DataFrame) -> pd.DataFrame:
     return out.resample("15min").sum(min_count=1)
 
 
-def plot(local: pd.DataFrame, doel) -> None:
-    """
-    Tijdreeks van zonnepanelen, prijs, batterij en net per kwartier (lokale tijd).
-    Trapjes: elke waarde geldt vanaf het begin van zijn kwartier.
-    doel: "" = venster tonen, bestandsnaam = opslaan als afbeelding,
-    BytesIO = PNG in het geheugen (voor de webserver).
-    """
-    import matplotlib
-    if doel != "":
-        matplotlib.use("Agg")           # opslaan werkt ook zonder scherm (Pi/Docker)
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
-
-    t = local.index
-    batt = local["batt_w"] * POWER_TO_W * (1 if CHARGE_IS_POSITIVE else -1)
-
-    fig, (ax_s, ax_p, ax_b, ax_n, ax_w) = plt.subplots(5, 1, sharex=True, figsize=(12, 13))
-
-    ax_s.step(t, local["solar_w"], where="post", color="goldenrod", linewidth=0.8)
-    ax_s.fill_between(t, local["solar_w"], 0, step="post", color="gold", alpha=0.5)
-    ax_s.set_ylabel("Zonnepanelen (W)")
-    ax_s.set_title("Zonnepanelen, prijs, batterij en net per kwartier; winst per dag")
-    ax_s.set_ylim(bottom=0)
-    ax_s.grid(alpha=0.3)
-
-    ax_p.step(t, local["price"], where="post", color="tab:blue",
-              label=f"incl. energiebelasting (+{ENERGY_TAX:.4f})")
-    ax_p.step(t, local["price_market"], where="post", color="tab:blue", alpha=0.4,
-              linestyle=":", label="marktprijs")
-    ax_p.set_ylabel("Prijs (EUR/kWh)")
-    ax_p.legend(loc="upper left")
-    ax_p.grid(alpha=0.3)
-
-    ax_b.step(t, batt, where="post", color="0.3", linewidth=0.8)
-    # clip i.p.v. where=: anders valt bij trapjes het laatste kwartier van elk blok weg
-    ax_b.fill_between(t, batt.clip(lower=0), 0, step="post", color="tab:green",
-                      alpha=0.5, label="laden")
-    ax_b.fill_between(t, batt.clip(upper=0), 0, step="post", color="tab:orange",
-                      alpha=0.5, label="ontladen")
-    ax_b.axhline(0, color="0.5", linewidth=0.8)
-    ax_b.set_ylabel("Batterijvermogen (W)")
-    ax_b.legend(loc="upper right")
-    ax_b.grid(alpha=0.3)
-
-    # Net: afname (Gi) boven de nullijn, teruglevering (Ge) eronder.
-    ax_n.step(t, local["gi_w"], where="post", color="tab:red", linewidth=0.8)
-    ax_n.fill_between(t, local["gi_w"], 0, step="post", color="tab:red",
-                      alpha=0.4, label="afname Gi")
-    ax_n.step(t, -local["ge_w"], where="post", color="tab:purple", linewidth=0.8)
-    ax_n.fill_between(t, -local["ge_w"], 0, step="post", color="tab:purple",
-                      alpha=0.4, label="teruglevering Ge")
-    # Auto als lijn over de afname heen: laat zien welk deel van Gi de auto is.
-    ax_n.step(t, local["car_w"], where="post", color="black", linewidth=1.2,
-              linestyle="--", label="laden auto")
-    # Per laadsessie van de auto de kosten erboven: kWh per kwartier x prijs a.
-    # Sessie = aaneengesloten kwartieren > 100 W; pauzes tot 30 min tellen mee.
-    car_w = local["car_w"].fillna(0)
-    sessies = []                                # [eerste, laatste] positie
-    for i, aan in enumerate(car_w > 100):
-        if not aan:
-            continue
-        if sessies and i - sessies[-1][1] <= 3:
-            sessies[-1][1] = i
-        else:
-            sessies.append([i, i])
-    for eerste, laatste in sessies:
-        sel = local.iloc[eerste:laatste + 1]
-        kwh = sel["car_w"].fillna(0) / 1000 * 0.25
-        if kwh.sum() < 0.5:                     # kort piekje, geen echte sessie
-            continue
-        kosten = (kwh * sel["price"]).sum()
-        begin, eind = sel.index[0], sel.index[-1] + pd.Timedelta(minutes=15)
-        ax_n.annotate(f"auto €{kosten:.2f}\n{kwh.sum():.1f} kWh",
-                      xy=(begin + (eind - begin) / 2, sel["gi_w"].max()),
-                      xytext=(0, 5), textcoords="offset points", ha="center", va="bottom",
-                      fontsize=8, bbox=dict(boxstyle="round,pad=0.3", facecolor="white",
-                                            edgecolor="0.6"))
-    ax_n.margins(y=0.25)                        # ruimte voor de labels
-    ax_n.axhline(0, color="0.5", linewidth=0.8)
-    ax_n.set_ylabel("Net (W)")
-    ax_n.legend(loc="upper right")
-    ax_n.grid(alpha=0.3)
-
-    # Winst per dag zonder salderen (zelfde getallen als de dagtabel in de terminal).
-    reeksen = [("profit_zonder_saldering_eur", "winst zonder salderen", "tab:orange")]
-    winst = local[[k for k, _, _ in reeksen]]
-    for _, g in winst.groupby(t.date):
-        begin, eind = g.index[0], g.index[-1] + pd.Timedelta(minutes=15)
-        if begin.hour == 0 and begin.minute == 0:
-            for a in (ax_s, ax_p, ax_b, ax_n, ax_w):
-                a.axvline(begin, color="0.4", linewidth=0.8, linestyle=":")
-        breedte = (eind - begin) * 0.6
-        midden = begin + (eind - begin) / 2
-        for kol, _, kleur in reeksen:
-            totaal = round(g[kol].sum(), 2) + 0.0      # + 0.0 voorkomt "-0.00"
-            x = midden - breedte / 2
-            ax_w.bar(x, totaal, width=breedte, align="edge", color=kleur, alpha=0.7)
-            if eind - begin < pd.Timedelta(hours=6):   # te smal voor een leesbaar label
-                continue
-            ax_w.annotate(f"{totaal:+.2f}", xy=(x + breedte / 2, totaal),
-                          xytext=(0, 3 if totaal >= 0 else -3), textcoords="offset points",
-                          ha="center", va="bottom" if totaal >= 0 else "top", fontsize=8)
-    ax_w.axhline(0, color="0.5", linewidth=0.8)
-    ax_w.set_ylabel("Winst per dag (EUR)")
-    # Titel boven het paneel in plaats van een legenda: die viel over de label van de eerste balk.
-    kol, label, _ = reeksen[0]
-    ax_w.set_title(f"{label[0].upper()}{label[1:]} per dag (totaal {winst[kol].sum():+.2f} EUR)",
-                   loc="left", fontsize=9)
-    ax_w.margins(y=0.3)                        # ruimte voor de labels
-    ax_w.grid(alpha=0.3)
-
-    ax_w.xaxis.set_major_formatter(mdates.DateFormatter("%d-%m %H:%M", tz=t.tz))
-    fig.autofmt_xdate()
-    fig.tight_layout()
-
-    if doel == "":
-        plt.show()
-    else:
-        fig.savefig(doel, dpi=120)
-        if isinstance(doel, str):
-            print(f"Grafiek opgeslagen in {doel}")
-    plt.close(fig)
-
-
-# --------------------------------------------------------------------------
-# WEBSERVER (optioneel, --serve-port): laatste grafiek in de browser
-# --------------------------------------------------------------------------
-_laatste_grafiek = None     # (png-bytes, tijdstip); gezet door run(), gelezen door de server
-
-
-class GrafiekHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        pad = self.path.split("?")[0]
-        grafiek = _laatste_grafiek
-        if pad == "/plot.png" and grafiek:
-            self._stuur(200, "image/png", grafiek[0])
-        elif pad in ("/", "/index.html"):
-            if grafiek:
-                inhoud = (f'<p>Bijgewerkt: {grafiek[1]:%d-%m-%Y %H:%M}</p>'
-                          f'<img src="/plot.png?t={int(grafiek[1].timestamp())}" alt="Batterijgrafiek">')
-            else:
-                inhoud = "<p>Nog geen grafiek: de eerste berekening loopt nog.</p>"
-            html = ('<!doctype html><html lang="nl"><head><meta charset="utf-8">'
-                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                    '<meta http-equiv="refresh" content="60"><title>Thuisbatterij</title>'
-                    '<style>body{font-family:sans-serif;margin:16px;background:#fff;color:#222}'
-                    'img{max-width:100%;height:auto}</style></head>'
-                    f'<body><h1>Thuisbatterij</h1>{inhoud}</body></html>')
-            self._stuur(200, "text/html; charset=utf-8", html.encode())
-        else:
-            self._stuur(404, "text/plain; charset=utf-8", "Niet gevonden".encode())
-
-    def _stuur(self, status: int, soort: str, body: bytes) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", soort)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):       # geen logregel per verzoek
-        pass
-
-
-def start_webserver(poort: int) -> bool:
-    """Start de webserver in een achtergrondthread; False als dat niet lukt."""
-    try:
-        server = ThreadingHTTPServer(("0.0.0.0", poort), GrafiekHandler)
-    except OSError as e:                # bv. poort al in gebruik: rekenen gaat gewoon door
-        print(f"Webserver niet gestart op poort {poort}: {e}", flush=True)
-        return False
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Grafiek via webserver: http://localhost:{poort}/ (op de Pi: "
-          f"http://raspberrypi400.local:{poort}/)", flush=True)
-    return True
-
-
 def run(args) -> None:
     """Eén berekening over de laatste `args.days` dagen."""
-    global _laatste_grafiek
     with InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG, timeout=60_000) as client:
         # Batterij en net per minuut (nodig voor 'zonder salderen');
         # het kwartiergemiddelde volgt daar zelf uit.
@@ -367,7 +186,7 @@ def run(args) -> None:
             )
         start = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=args.days)
         df = df[df.index >= start].copy()
-        # Zon en net alleen ter informatie (grafiek/--show): pas na dropna toevoegen,
+        # Zon en net alleen ter informatie (--show): pas na dropna toevoegen,
         # zodat een gat in die data de berekening niet beïnvloedt.
         for s in (solar, gi, ge, car):
             df[s.name] = s.reindex(df.index)
@@ -408,17 +227,6 @@ def run(args) -> None:
         print(f"\nWinst zonder salderen: {daily['profit_zonder_saldering_eur'].sum():6.2f} EUR "
               f"(energiebelasting {ENERGY_TAX:.4f}, terugleverkosten {FEED_IN_COST:.4f} EUR/kWh)")
 
-        if args.plot is not None:
-            plot(local, args.plot)
-
-        if args.serve_port > 0:
-            try:
-                buf = io.BytesIO()
-                plot(local, buf)
-                _laatste_grafiek = (buf.getvalue(), pd.Timestamp.now(tz=TIMEZONE))
-            except Exception as e:          # mislukte grafiek mag het schrijven niet tegenhouden
-                print(f"Grafiek voor webserver mislukt: {e}", flush=True)
-
         if args.dry_run:
             return
 
@@ -444,31 +252,10 @@ def main() -> None:
     ap.add_argument("--every-minutes", type=int, default=int(os.getenv("RUN_EVERY_MINUTES", "0")),
                     help="0 = één keer draaien; >0 = blijven draaien en elke N minuten herhalen "
                          "(env: RUN_EVERY_MINUTES)")
-    ap.add_argument("--plot", nargs="?", const="", default=None, metavar="BESTAND",
-                    help="toon een grafiek van prijs en batterijvermogen; "
-                         "met BESTAND (bv. plot.png) wordt hij opgeslagen")
-    ap.add_argument("--serve-port", type=int, default=int(os.getenv("PLOT_PORT", "0")),
-                    metavar="POORT",
-                    help="0 = uit; >0 = laatste grafiek tonen via een webserver op deze poort "
-                         "(env: PLOT_PORT)")
     args = ap.parse_args()
-
-    if args.plot == "" and args.every_minutes > 0:
-        ap.error("--plot zonder bestand blokkeert de service-modus; "
-                 "geef --every-minutes 0 mee of een bestandsnaam")
-    if args.plot == "" and args.serve_port > 0:
-        ap.error("--plot zonder bestand opent een venster; combineer dat niet met --serve-port")
-
-    serveert = args.serve_port > 0 and start_webserver(args.serve_port)
 
     if args.every_minutes <= 0:
         run(args)
-        if serveert and _laatste_grafiek:   # eenmalig: blijf de grafiek serveren
-            print("Ctrl+C om te stoppen.", flush=True)
-            try:
-                threading.Event().wait()
-            except KeyboardInterrupt:
-                pass
         return
 
     print(f"Service-modus: elke {args.every_minutes} min, laatste {args.days} dagen.", flush=True)

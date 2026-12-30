@@ -10,8 +10,6 @@ Eén Python-script (`battery_revenue.py`) dat de financiële opbrengst van de th
 - brengt beide naar een kwartierraster (Flux `aggregateWindow` + `fill(usePrevious)`, omdat HA alleen bij wijziging schrijft)
 - berekent per kwartier `charged_kwh`, `discharged_kwh`, `cost_eur`, `revenue_eur`, `profit_eur`
 - schrijft dit terug als measurement `battery_revenue`; Grafana toont het
-- toont optioneel de laatste grafiek via een kleine webserver (`--serve-port` / `PLOT_PORT`; in Docker poort 8050,
-  op de Pi http://raspberrypi400.local:8050/)
 
 Onderdeel van de bredere home-automation setup (InfluxDB en Grafana in repo `CvanderStoep/monitoring`), maar draait als losse container.
 
