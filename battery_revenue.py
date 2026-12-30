@@ -6,7 +6,6 @@ Getoond wordt alleen de winst zonder salderen (salderen stopt per 2027-01-01):
   winst = (Gi' - Gi) * a - (Ge' - Ge) * f
   a = marktprijs + energiebelasting, f = terugleverprijs,
   Gi/Ge = werkelijke afname/teruglevering, Gi'/Ge' = zonder batterij.
-Het veld profit_saldering_eur (= (ontladen - geladen) * a) wordt nog wel geschreven, voor de geschiedenis.
 
 Bronnen (Home Assistant -> InfluxDB 2.x):
   - sensor.plug_in_battery_power                          vermogen batterij (W)
@@ -193,12 +192,10 @@ def run(args) -> None:
 
         df = df.join(energie)
 
-        # Met salderen: één prijs a (marktprijs + energiebelasting) voor alles.
+        # Kosten van laden en opbrengst van ontladen tegen prijs a (voor de gemiddelde prijzen in Grafana).
         df["price"] = df["price_market"] + ENERGY_TAX     # a
         df["cost_eur"] = df["charged_kwh"] * df["price"]
         df["revenue_eur"] = df["discharged_kwh"] * df["price"]
-        df["profit_eur"] = df["revenue_eur"] - df["cost_eur"]
-        df["profit_saldering_eur"] = df["profit_eur"]
 
         # Zonder salderen: minder afname tegen a, minder teruglevering tegen f.
         # Kwartieren zonder netdata blijven leeg (NaN) en worden niet geschreven.
@@ -208,8 +205,7 @@ def run(args) -> None:
             - (df["ge_zonder_batt_kwh"] - df["ge_kwh"]) * df["price_feed_in"]
         )
 
-        cols = ["charged_kwh", "discharged_kwh", "cost_eur", "revenue_eur", "profit_eur",
-                "profit_saldering_eur", "profit_zonder_saldering_eur",
+        cols = ["charged_kwh", "discharged_kwh", "cost_eur", "revenue_eur", "profit_zonder_saldering_eur",
                 "gi_kwh", "ge_kwh", "gi_zonder_batt_kwh", "ge_zonder_batt_kwh"]
         local = df.tz_convert(TIMEZONE)
 

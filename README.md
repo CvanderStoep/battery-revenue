@@ -15,7 +15,7 @@ Belangrijk:
 Gebruik lokaal:
 
 ```bash
-python battery_revenue.py --days 7 --dry-run --show
+uv run python battery_revenue.py --days 7 --every-minutes 0 --dry-run --show
 ```
 
 Gebruik in Docker:
@@ -34,21 +34,21 @@ Configuratie:
 Winst (velden in measurement `battery_revenue`). Terminal en Grafana tonen alleen **zonder salderen**
 (salderen stopt per 2027-01-01):
 - `profit_zonder_saldering_eur`: (Gi′ − Gi) × a − (Ge′ − Ge) × f, met a = marktprijs + energiebelasting. Gi/Ge is de werkelijke afname/teruglevering, Gi′/Ge′ wat het net zonder batterij had gedaan.
-- `profit_saldering_eur` (= `profit_eur`): (ontladen − geladen) × a. Wordt nog geschreven voor de geschiedenis, maar nergens meer getoond.
+- `cost_eur`, `revenue_eur`: wat laden kostte en ontladen opbracht tegen prijs a; Grafana berekent hieruit de gemiddelde prijzen.
 - `gi_kwh`, `ge_kwh`, `gi_zonder_batt_kwh`, `ge_zonder_batt_kwh`: de energie per kwartier achter die berekening. Deze wordt per minuut berekend en per kwartier opgeteld, omdat afname en teruglevering binnen één kwartier allebei kunnen voorkomen.
 
-Voorbeeld van een run zonder schrijven naar InfluxDB:
+Oude punten in InfluxDB (tot de opschoning) hebben ook nog `profit_eur` en `profit_saldering_eur`; die worden niet meer geschreven.
+
+## Commando's
 
 ```bash
-python battery_revenue.py --days 3 --dry-run --show
+# lokaal (altijd uv run; .env zet RUN_EVERY_MINUTES en INFLUX_URL, let op welke InfluxDB dat is)
+uv run python battery_revenue.py --days 3 --every-minutes 0 --show --dry-run   # één keer, met tabel, schrijft niets
+
+# op de Pi, in ~/battery-revenue
+git pull && docker compose up --build -d
+docker logs -f --tail 50 battery-revenue
 ```
 
-Voor continue service-modus:
-
-```bash
-python battery_revenue.py --days 3 --every-minutes 1
-```
-
-Alles gecombineerd:
-
-python battery_revenue.py --days 3 --every-minutes 1 --show --dry-run
+Na het verplaatsen van de map klopt het pad in `.venv` niet meer ("No module named 'pandas'"):
+`rm -rf .venv && uv sync`.

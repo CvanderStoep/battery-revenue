@@ -8,7 +8,7 @@ Eén Python-script (`battery_revenue.py`) dat de financiële opbrengst van de th
   - `plug_in_battery_power` — vermogen batterij in W (positief = laden)
   - `energyzero_today_energy_current_hour_price` — stroomprijs in EUR/kWh
 - brengt beide naar een kwartierraster (Flux `aggregateWindow` + `fill(usePrevious)`, omdat HA alleen bij wijziging schrijft)
-- berekent per kwartier `charged_kwh`, `discharged_kwh`, `cost_eur`, `revenue_eur`, `profit_eur`
+- berekent per kwartier `charged_kwh`, `discharged_kwh`, `cost_eur`, `revenue_eur`, `profit_zonder_saldering_eur`
 - schrijft dit terug als measurement `battery_revenue`; Grafana toont het
 
 Onderdeel van de bredere home-automation setup (InfluxDB en Grafana in repo `CvanderStoep/monitoring`), maar draait als losse container.
@@ -18,7 +18,6 @@ Onderdeel van de bredere home-automation setup (InfluxDB en Grafana in repo `Cva
 - `pyproject.toml` + `uv.lock` — afhankelijkheden voor lokaal (uv, Python 3.14)
 - `requirements.txt` — afhankelijkheden voor de Docker-image
 - `Dockerfile`, `docker-compose.yml` — container `battery-revenue` op extern netwerk `ha_network`
-- `COMMANDS.md` — veelgebruikte commando's
 - `.env` — lokale config en secrets (InfluxDB URL/token/org/bucket)
 
 ## Commando's
