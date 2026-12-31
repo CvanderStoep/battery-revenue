@@ -34,6 +34,8 @@ Configuratie:
 Winst (velden in measurement `battery_revenue`). Terminal en Grafana tonen alleen **zonder salderen**
 (salderen stopt per 2027-01-01):
 - `profit_zonder_saldering_eur`: (Gi′ − Gi) × a − (Ge′ − Ge) × f, met a = marktprijs + energiebelasting. Gi/Ge is de werkelijke afname/teruglevering, Gi′/Ge′ wat het net zonder batterij had gedaan.
+- `profit_verschoven_eur`: dezelfde winst, maar de laadkosten tellen pas mee als de stroom de batterij verlaat (naar verhouding van de daling van het laadniveau). Laden op dag 1 en ontladen op dag 2 geeft dan geen verlies op dag 1. Van leeg tot leeg is de som gelijk aan `profit_zonder_saldering_eur`.
+- `stored_cost_eur`: laadkosten die nog in de batterij zitten, aan het eind van het kwartier. Een volgende berekening begint met deze stand; ontbreekt die, dan begint de telling als de batterij leeg is.
 - `cost_eur`, `revenue_eur`: wat laden kostte en ontladen opbracht tegen prijs a; Grafana berekent hieruit de gemiddelde prijzen.
 - `gi_kwh`, `ge_kwh`, `gi_zonder_batt_kwh`, `ge_zonder_batt_kwh`: de energie per kwartier achter die berekening. Deze wordt per minuut berekend en per kwartier opgeteld, omdat afname en teruglevering binnen één kwartier allebei kunnen voorkomen.
 

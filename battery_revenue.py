@@ -7,8 +7,12 @@ Getoond wordt alleen de winst zonder salderen (salderen stopt per 2027-01-01):
   a = marktprijs + energiebelasting, f = terugleverprijs,
   Gi/Ge = werkelijke afname/teruglevering, Gi'/Ge' = zonder batterij.
 
+Daarnaast de winst met verschoven laadkosten: wat laden kostte, telt pas mee
+als de stroom uit de batterij gaat (zie winst_met_voorraad).
+
 Bronnen (Home Assistant -> InfluxDB 2.x):
   - sensor.plug_in_battery_power                          vermogen batterij (W)
+  - sensor.plug_in_battery_state_of_charge                laadniveau batterij (%)
   - sensor.energyzero_today_energy_current_hour_price     prijs EUR/kWh (per uur)
 
 Resultaat wordt teruggeschreven als measurement 'battery_revenue' voor Grafana.
@@ -49,6 +53,7 @@ BUCKET_TARGET = os.getenv("INFLUX_BUCKET_TARGET", BUCKET_SOURCE)
 # Flux-filters per signaal.
 # Home Assistant schrijft: tag entity_id (zonder "sensor."), field "value".
 FILTER_BATTERY = 'r.entity_id == "plug_in_battery_power" and r._field == "value"'
+FILTER_SOC = 'r.entity_id == "plug_in_battery_state_of_charge" and r._field == "value"'
 FILTER_PRICE = 'r.entity_id == "energyzero_today_energy_current_hour_price" and r._field == "value"'
 # Zonnepanelen komen niet uit HA maar uit een eigen measurement (in W).
 FILTER_SOLAR = 'r._measurement == "solarpanel" and r._field == "power"'
@@ -67,6 +72,11 @@ CHARGE_IS_POSITIVE = True   # True: positief vermogen = laden, negatief = ontlad
 ENERGY_TAX = float(os.getenv("ENERGY_TAX_EUR_KWH", "0.1065"))  # tarief 2027 incl. btw
 # Zonder salderen: terugleverprijs f = marktprijs - terugleverkosten (EUR/kWh).
 FEED_IN_COST = float(os.getenv("FEED_IN_COST_EUR_KWH", "0.0"))
+
+# Winst met verschoven laadkosten: tot en met dit laadniveau (%) is de batterij leeg.
+SOC_LEEG = 1.0
+# Minder laden dan dit per kwartier (kWh) is stand-by, geen echte laadbeurt.
+STANDBY_KWH = 0.02
 
 TIMEZONE = "Europe/Amsterdam"
 # --------------------------------------------------------------------------
@@ -154,6 +164,60 @@ def energie_per_kwartier(minuut: pd.DataFrame) -> pd.DataFrame:
     return out.resample("15min").sum(min_count=1)
 
 
+def winst_met_voorraad(df: pd.DataFrame, voorraad: float | None) -> pd.DataFrame:
+    """
+    Winst per kwartier waarbij de laadkosten pas meetellen als de stroom de
+    batterij verlaat. Laden zet de kosten in de voorraad (EUR). Daalt het
+    laadniveau, dan gaat hetzelfde deel van de voorraad eruit als kosten; is de
+    batterij leeg, dan alles. Laad- en stand-byverlies zit daar dus in.
+    Over een periode van leeg tot leeg is de som gelijk aan de gewone winst.
+
+    df: kolommen charged_kwh, discharged_kwh, profit_zonder_saldering_eur,
+        soc_begin, soc_eind (%), één rij per kwartier.
+    voorraad: laadkosten in de batterij vóór de eerste rij; None = onbekend, dan
+        begint de telling pas als de batterij leeg is (eerdere rijen blijven NaN).
+    """
+    winst, stand = [], []
+    kolommen = ["charged_kwh", "discharged_kwh", "profit_zonder_saldering_eur", "soc_begin", "soc_eind"]
+    for geladen, ontladen, gewoon, begin, eind in df[kolommen].itertuples(index=False):
+        if voorraad is None:
+            winst.append(float("nan"))
+            stand.append(float("nan"))
+            if eind <= SOC_LEEG and geladen < STANDBY_KWH:
+                voorraad = 0.0                          # leeg: vanaf het volgende kwartier bekend
+            continue
+        gewoon = 0.0 if pd.isna(gewoon) else gewoon     # geen netdata: ook in de gewone winst niet geteld
+        if geladen >= ontladen:
+            voorraad -= gewoon                          # laden: kosten naar de voorraad
+            w = 0.0
+        else:
+            w = gewoon                                  # ontladen: opbrengst
+        if eind <= SOC_LEEG and (eind < begin or geladen < STANDBY_KWH):
+            deel = 1.0
+        elif eind < begin:
+            deel = (begin - eind) / begin
+        else:
+            deel = 0.0                                  # ook als het laadniveau onbekend is
+        w -= voorraad * deel
+        voorraad -= voorraad * deel
+        winst.append(w)
+        stand.append(voorraad)
+    return pd.DataFrame({"profit_verschoven_eur": winst, "stored_cost_eur": stand}, index=df.index, dtype=float)
+
+
+def lees_voorraad(client: InfluxDBClient, tijd: pd.Timestamp) -> float | None:
+    """Voorraad (EUR) van het laatste kwartier vóór `tijd` uit een eerdere berekening, anders None."""
+    q = f'''
+from(bucket: "{BUCKET_TARGET}")
+  |> range(start: {(tijd - pd.Timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}, stop: {tijd.strftime("%Y-%m-%dT%H:%M:%SZ")})
+  |> filter(fn: (r) => r._measurement == "battery_revenue" and r._field == "stored_cost_eur")
+  |> last()
+  |> keep(columns: ["_time", "_value"])
+'''
+    s = query_series(client, q, "stored_cost_eur").dropna()
+    return None if s.empty else float(s.iloc[-1])
+
+
 def run(args) -> None:
     """Eén berekening over de laatste `args.days` dagen."""
     with InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG, timeout=60_000) as client:
@@ -162,11 +226,12 @@ def run(args) -> None:
         batt_m = query_series(client, flux(FILTER_BATTERY, "minute", args.days), "batt_w")
         gi_m = query_series(client, flux(FILTER_GRID_IMPORT, "minute", args.days), "gi_w")
         ge_m = query_series(client, flux(FILTER_GRID_EXPORT, "minute", args.days), "ge_w")
+        soc = query_series(client, flux(FILTER_SOC, "last", args.days), "soc_eind")
         price = query_series(client, flux(FILTER_PRICE, "last", args.days), "price_market")
         solar = query_series(client, flux(FILTER_SOLAR, "mean", args.days), "solar_w")
         car = query_series(client, flux(FILTER_CAR, "mean", args.days), "car_w")
 
-        for s in (batt_m, price, solar, gi_m, ge_m, car):
+        for s in (batt_m, soc, price, solar, gi_m, ge_m, car):
             if s.dropna().empty:
                 print(f"  {s.name}: GEEN data")
             else:
@@ -205,7 +270,19 @@ def run(args) -> None:
             - (df["ge_zonder_batt_kwh"] - df["ge_kwh"]) * df["price_feed_in"]
         )
 
+        # Winst met verschoven laadkosten; laadniveau aan het begin = eind van het vorige kwartier.
+        df["soc_eind"] = soc.reindex(df.index)
+        df["soc_begin"] = soc.shift(1).reindex(df.index)
+        voorraad = lees_voorraad(client, df.index[0])
+        df = df.join(winst_met_voorraad(df, voorraad))
+        if voorraad is None:
+            eerste = df["stored_cost_eur"].first_valid_index()
+            print("  Verschoven winst: geen eerdere voorraad, " + (
+                "batterij is in deze periode niet leeg geweest: niet berekend" if eerste is None
+                else f"telt vanaf {eerste.tz_convert(TIMEZONE):%Y-%m-%d %H:%M} (batterij leeg)"))
+
         cols = ["charged_kwh", "discharged_kwh", "cost_eur", "revenue_eur", "profit_zonder_saldering_eur",
+                "profit_verschoven_eur", "stored_cost_eur",
                 "gi_kwh", "ge_kwh", "gi_zonder_batt_kwh", "ge_zonder_batt_kwh"]
         local = df.tz_convert(TIMEZONE)
 
@@ -215,13 +292,17 @@ def run(args) -> None:
                 print(local[["solar_w", "gi_w", "ge_w", "car_w", "batt_w", "price_market", "price"]
                             + cols].round(4).to_string())
         dagcols = ["charged_kwh", "discharged_kwh", "gi_kwh", "ge_kwh",
-                   "gi_zonder_batt_kwh", "ge_zonder_batt_kwh", "profit_zonder_saldering_eur"]
+                   "gi_zonder_batt_kwh", "ge_zonder_batt_kwh", "profit_zonder_saldering_eur",
+                   "profit_verschoven_eur"]
         daily = local.groupby(local.index.date)[dagcols].sum()
+        daily["stored_cost_eur"] = local.groupby(local.index.date)["stored_cost_eur"].last()
         with pd.option_context("display.width", 250):
             print()
             print(daily.round(3).to_string())
         print(f"\nWinst zonder salderen: {daily['profit_zonder_saldering_eur'].sum():6.2f} EUR "
               f"(energiebelasting {ENERGY_TAX:.4f}, terugleverkosten {FEED_IN_COST:.4f} EUR/kWh)")
+        print(f"Met verschoven laadkosten: {daily['profit_verschoven_eur'].sum():6.2f} EUR "
+              f"(nog in de batterij: {df['stored_cost_eur'].iloc[-1]:.2f} EUR)")
 
         if args.dry_run:
             return
