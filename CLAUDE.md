@@ -7,7 +7,7 @@ Eén Python-script (`battery_revenue.py`) dat de financiële opbrengst van de th
 - leest uit InfluxDB 2.x (gevuld door Home Assistant):
   - `plug_in_battery_power` — vermogen batterij in W (positief = laden)
   - `plug_in_battery_state_of_charge` — laadniveau in %
-  - `energyzero_today_energy_current_hour_price` — stroomprijs in EUR/kWh
+  - measurement `energy_prices` (geschreven door `ev-charging`) — stroomprijs in EUR/kWh, de enige prijsbron
 - brengt beide naar een kwartierraster (Flux `aggregateWindow` + `fill(usePrevious)`, omdat HA alleen bij wijziging schrijft)
 - berekent per kwartier `charged_kwh`, `discharged_kwh`, `cost_eur`, `revenue_eur`, `profit_zonder_saldering_eur`
 - berekent ook `profit_verschoven_eur` (laadkosten tellen pas bij ontladen) en `stored_cost_eur` (laadkosten nog in de batterij); de stand loopt door tussen berekeningen

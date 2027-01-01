@@ -2,20 +2,28 @@
 """
 Opbrengst thuisbatterij per kwartier en per dag.
 
-Getoond wordt alleen de winst zonder salderen (salderen stopt per 2027-01-01):
+Gerekend wordt met de regels van dat moment (zie tarieven): met salderen t/m 2026,
+zonder salderen vanaf 2027-01-01:
   winst = (Gi' - Gi) * a - (Ge' - Ge) * f
-  a = marktprijs + energiebelasting, f = terugleverprijs,
+  a = marktprijs + energiebelasting, f = terugleverprijs (bij salderen gelijk aan a),
   Gi/Ge = werkelijke afname/teruglevering, Gi'/Ge' = zonder batterij.
 
 Daarnaast de winst met verschoven laadkosten: wat laden kostte, telt pas mee
 als de stroom uit de batterij gaat (zie winst_met_voorraad).
 
+Ook berekend, voor het Grafana-dashboard Overzicht (measurement 'energy_costs'):
+nettokosten van het net, opbrengst van de zon en laadkosten van de auto
+(zie kosten_per_kwartier).
+
 Bronnen (Home Assistant -> InfluxDB 2.x):
   - sensor.plug_in_battery_power                          vermogen batterij (W)
   - sensor.plug_in_battery_state_of_charge                laadniveau batterij (%)
-  - sensor.energyzero_today_energy_current_hour_price     prijs EUR/kWh (per uur)
+  - energy_prices (geschreven door ev-charging)           prijs EUR/kWh (per uur)
 
-Resultaat wordt teruggeschreven als measurement 'battery_revenue' voor Grafana.
+  - zonnepanelen, netmeting (Tibber Pulse) en laadpaal    vermogen (W)
+
+Resultaat wordt teruggeschreven als measurements 'battery_revenue' en
+'energy_costs' voor Grafana.
 
 Installeren:  pip install influxdb-client pandas
 Draaien:      python battery_revenue.py --days 7 --dry-run
@@ -54,9 +62,12 @@ BUCKET_TARGET = os.getenv("INFLUX_BUCKET_TARGET", BUCKET_SOURCE)
 # Home Assistant schrijft: tag entity_id (zonder "sensor."), field "value".
 FILTER_BATTERY = 'r.entity_id == "plug_in_battery_power" and r._field == "value"'
 FILTER_SOC = 'r.entity_id == "plug_in_battery_state_of_charge" and r._field == "value"'
-FILTER_PRICE = 'r.entity_id == "energyzero_today_energy_current_hour_price" and r._field == "value"'
+# Uurprijzen, geschreven door ev-charging; dezelfde bron als de prijsgrafieken in Grafana. Niet de prijssensor
+# van Home Assistant: die bleef op 9 en 10-12-2026 uren op een oude prijs staan.
+FILTER_PRICE = 'r._measurement == "energy_prices" and r._field == "price"'
 # Zonnepanelen komen niet uit HA maar uit een eigen measurement (in W).
-FILTER_SOLAR = 'r._measurement == "solarpanel" and r._field == "power"'
+# De logger schrijft soms nep-punten (16880 W); boven 4000 W kan niet.
+FILTER_SOLAR = 'r._measurement == "solarpanel" and r._field == "power" and r._value < 4000.0'
 # Netmeting (Tibber Pulse op de P1-poort), beide in W en altijd >= 0:
 # Gi = afname van het net, Ge = teruglevering aan het net.
 FILTER_GRID_IMPORT = 'r.entity_id == "tibber_pulse_scheepmakersingel_1_power" and r._field == "value"'
@@ -67,11 +78,14 @@ FILTER_CAR = 'r.entity_id == "marielle_van_ooi_charge_power" and r._field == "va
 POWER_TO_W = 1.0            # 1.0 als de sensor in W meet, 1000 bij kW
 CHARGE_IS_POSITIVE = True   # True: positief vermogen = laden, negatief = ontladen
 
-# De prijssensor geeft de marktprijs incl. btw; energiebelasting (ook incl. btw)
+# energy_prices bevat de marktprijs incl. btw; energiebelasting (ook incl. btw)
 # komt erbij (EUR/kWh).
 ENERGY_TAX = float(os.getenv("ENERGY_TAX_EUR_KWH", "0.1065"))  # tarief 2027 incl. btw
 # Zonder salderen: terugleverprijs f = marktprijs - terugleverkosten (EUR/kWh).
 FEED_IN_COST = float(os.getenv("FEED_IN_COST_EUR_KWH", "0.0"))
+# Salderen gold t/m 31-12-2026: teruglevering telde toen tegen dezelfde prijs als afname,
+# met de energiebelasting van 2026 (0,0916 excl. btw).
+ENERGY_TAX_2026 = 0.11085
 
 # Winst met verschoven laadkosten: tot en met dit laadniveau (%) is de batterij leeg.
 SOC_LEEG = 1.0
@@ -79,6 +93,7 @@ SOC_LEEG = 1.0
 STANDBY_KWH = 0.02
 
 TIMEZONE = "Europe/Amsterdam"
+EINDE_SALDEREN = pd.Timestamp("2027-01-01", tz=TIMEZONE)
 # --------------------------------------------------------------------------
 
 print(f"Influx: {INFLUX_URL} | org={INFLUX_ORG} | bucket={BUCKET_SOURCE}")
@@ -164,6 +179,62 @@ def energie_per_kwartier(minuut: pd.DataFrame) -> pd.DataFrame:
     return out.resample("15min").sum(min_count=1)
 
 
+def tarieven(markt: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Prijs voor afname (a) en teruglevering (f) in EUR/kWh, volgens de regels die op dat moment golden."""
+    salderen = pd.Series(markt.index < EINDE_SALDEREN, index=markt.index)
+    a = markt + ENERGY_TAX
+    a = a.where(~salderen, markt + ENERGY_TAX_2026)
+    return a, (markt - FEED_IN_COST).where(~salderen, a)
+
+
+def kosten_per_kwartier(minuut: pd.DataFrame, prijs_markt: pd.Series) -> pd.DataFrame:
+    """
+    Kosten en opbrengsten per kwartier (EUR en kWh), met a en f uit tarieven(). Net als in
+    energie_per_kwartier eerst per minuut, dan opgeteld.
+
+    minuut: kolommen batt_w, gi_w, ge_w, solar_w, car_w (W, één rij per minuut).
+    prijs_markt: marktprijs per kwartier (EUR/kWh).
+      net_cost_eur       afname x a - teruglevering x f
+      solar_revenue_eur  direct zelf gebruikt x a + rest x f, alsof er geen batterij
+                         is; wat de batterij daar bovenop oplevert, zit al in de
+                         batterijwinst en telt zo niet dubbel
+      car_cost_eur       geladen x a (deel van net_cost_eur, geen extra bedrag)
+      house_kwh          net + zon - batterij - auto
+    Een kolom blijft leeg (NaN) zolang een benodigd signaal ontbreekt.
+    """
+    kwh = minuut / 1000 / 60
+    b = kwh["batt_w"] * POWER_TO_W * (1 if CHARGE_IS_POSITIVE else -1)      # + = laden
+    zon = kwh["solar_w"].clip(lower=0)
+    verbruik = (kwh["gi_w"] - kwh["ge_w"] + zon - b).clip(lower=0)          # huis + auto
+    q = pd.DataFrame({
+        "import_kwh": kwh["gi_w"],
+        "export_kwh": kwh["ge_w"],
+        "solar_kwh": zon,
+        "solar_self_kwh": zon.where(zon < verbruik, verbruik).where(zon.notna() & verbruik.notna()),
+        "car_kwh": kwh["car_w"],
+        "house_kwh": (verbruik - kwh["car_w"]).clip(lower=0),
+    }).resample("15min").sum(min_count=1)
+    markt = prijs_markt.reindex(q.index)
+    a, f = tarieven(markt)
+    q["net_cost_eur"] = q["import_kwh"] * a - q["export_kwh"] * f
+    q["solar_revenue_eur"] = q["solar_self_kwh"] * a + (q["solar_kwh"] - q["solar_self_kwh"]) * f
+    q["car_cost_eur"] = q["car_kwh"] * a
+    return q
+
+
+def maak_punten(measurement: str, df: pd.DataFrame) -> list[Point]:
+    """Eén InfluxDB-punt per rij; lege waarden (NaN) worden overgeslagen."""
+    points = []
+    for ts, r in df.iterrows():
+        velden = {k: float(v) for k, v in r.items() if pd.notna(v)}
+        if velden:
+            p = Point(measurement).time(ts.to_pydatetime(), WritePrecision.S)
+            for k, v in velden.items():
+                p = p.field(k, v)
+            points.append(p)
+    return points
+
+
 def winst_met_voorraad(df: pd.DataFrame, voorraad: float | None) -> pd.DataFrame:
     """
     Winst per kwartier waarbij de laadkosten pas meetellen als de stroom de
@@ -172,13 +243,13 @@ def winst_met_voorraad(df: pd.DataFrame, voorraad: float | None) -> pd.DataFrame
     batterij leeg, dan alles. Laad- en stand-byverlies zit daar dus in.
     Over een periode van leeg tot leeg is de som gelijk aan de gewone winst.
 
-    df: kolommen charged_kwh, discharged_kwh, profit_zonder_saldering_eur,
+    df: kolommen charged_kwh, discharged_kwh, winst (EUR, gewone winst),
         soc_begin, soc_eind (%), één rij per kwartier.
     voorraad: laadkosten in de batterij vóór de eerste rij; None = onbekend, dan
         begint de telling pas als de batterij leeg is (eerdere rijen blijven NaN).
     """
     winst, stand = [], []
-    kolommen = ["charged_kwh", "discharged_kwh", "profit_zonder_saldering_eur", "soc_begin", "soc_eind"]
+    kolommen = ["charged_kwh", "discharged_kwh", "winst", "soc_begin", "soc_eind"]
     for geladen, ontladen, gewoon, begin, eind in df[kolommen].itertuples(index=False):
         if voorraad is None:
             winst.append(float("nan"))
@@ -228,10 +299,11 @@ def run(args) -> None:
         ge_m = query_series(client, flux(FILTER_GRID_EXPORT, "minute", args.days), "ge_w")
         soc = query_series(client, flux(FILTER_SOC, "last", args.days), "soc_eind")
         price = query_series(client, flux(FILTER_PRICE, "last", args.days), "price_market")
-        solar = query_series(client, flux(FILTER_SOLAR, "mean", args.days), "solar_w")
-        car = query_series(client, flux(FILTER_CAR, "mean", args.days), "car_w")
+        solar_m = query_series(client, flux(FILTER_SOLAR, "minute", args.days), "solar_w")
+        car_m = query_series(client, flux(FILTER_CAR, "minute", args.days), "car_w")
+        solar, car = solar_m.resample("15min").mean(), car_m.resample("15min").mean()
 
-        for s in (batt_m, soc, price, solar, gi_m, ge_m, car):
+        for s in (batt_m, soc, price, solar_m, gi_m, ge_m, car_m):
             if s.dropna().empty:
                 print(f"  {s.name}: GEEN data")
             else:
@@ -257,17 +329,24 @@ def run(args) -> None:
 
         df = df.join(energie)
 
+        kosten = kosten_per_kwartier(
+            pd.concat([batt_m, gi_m, ge_m, solar_m, car_m], axis=1, sort=True), price)
+        kosten = kosten[kosten.index >= start]
+
         # Kosten van laden en opbrengst van ontladen tegen prijs a (voor de gemiddelde prijzen in Grafana).
-        df["price"] = df["price_market"] + ENERGY_TAX     # a
+        df["price"], df["price_feed_in"] = tarieven(df["price_market"])     # a, f
         df["cost_eur"] = df["charged_kwh"] * df["price"]
         df["revenue_eur"] = df["discharged_kwh"] * df["price"]
 
-        # Zonder salderen: minder afname tegen a, minder teruglevering tegen f.
+        # Minder afname tegen a, minder teruglevering tegen f.
         # Kwartieren zonder netdata blijven leeg (NaN) en worden niet geschreven.
-        df["price_feed_in"] = df["price_market"] - FEED_IN_COST   # f
+        minder_afname = df["gi_zonder_batt_kwh"] - df["gi_kwh"]
+        minder_terug = df["ge_zonder_batt_kwh"] - df["ge_kwh"]
+        df["winst"] = minder_afname * df["price"] - minder_terug * df["price_feed_in"]
+        # Ter vergelijking: altijd met de regels van 2027, ook voor 2026 (niet in Grafana).
         df["profit_zonder_saldering_eur"] = (
-            (df["gi_zonder_batt_kwh"] - df["gi_kwh"]) * df["price"]
-            - (df["ge_zonder_batt_kwh"] - df["ge_kwh"]) * df["price_feed_in"]
+            minder_afname * (df["price_market"] + ENERGY_TAX)
+            - minder_terug * (df["price_market"] - FEED_IN_COST)
         )
 
         # Winst met verschoven laadkosten; laadniveau aan het begin = eind van het vorige kwartier.
@@ -301,23 +380,21 @@ def run(args) -> None:
             print(daily.round(3).to_string())
         print(f"\nWinst zonder salderen: {daily['profit_zonder_saldering_eur'].sum():6.2f} EUR "
               f"(energiebelasting {ENERGY_TAX:.4f}, terugleverkosten {FEED_IN_COST:.4f} EUR/kWh)")
-        print(f"Met verschoven laadkosten: {daily['profit_verschoven_eur'].sum():6.2f} EUR "
+        print(f"Volgens de regels van dat moment, met verschoven laadkosten: {daily['profit_verschoven_eur'].sum():6.2f} EUR "
               f"(nog in de batterij: {df['stored_cost_eur'].iloc[-1]:.2f} EUR)")
+        kosten_lokaal = kosten.tz_convert(TIMEZONE)
+        with pd.option_context("display.width", 250):
+            print("\nKosten en opbrengsten per dag:")
+            print(kosten_lokaal.groupby(kosten_lokaal.index.date).sum().round(3).to_string())
 
         if args.dry_run:
             return
 
-        points = []
-        for ts, r in df.iterrows():
-            p = Point("battery_revenue").time(ts.to_pydatetime(), WritePrecision.S)
-            for c in cols:
-                if pd.notna(r[c]):                   # InfluxDB kent geen NaN
-                    p = p.field(c, float(r[c]))
-            points.append(p)
+        points = maak_punten("battery_revenue", df[cols]) + maak_punten("energy_costs", kosten)
         client.write_api(write_options=SYNCHRONOUS).write(
             bucket=BUCKET_TARGET, org=INFLUX_ORG, record=points
         )
-        print(f"{len(points)} kwartierpunten geschreven naar '{BUCKET_TARGET}'.")
+        print(f"{len(points)} punten geschreven naar '{BUCKET_TARGET}'.")
 
 
 def main() -> None:
